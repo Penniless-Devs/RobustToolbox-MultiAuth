@@ -5,6 +5,7 @@ using System.Net;
 using System.Text.Json.Nodes;
 using System.Web;
 using Robust.Shared;
+using Robust.Shared.Network;
 using Robust.Shared.Utility;
 
 namespace Robust.Server.ServerStatus
@@ -95,6 +96,15 @@ namespace Robust.Server.ServerStatus
                     ? Convert.ToBase64String(_netManager.CryptoPublicKey)
                     : null
             };
+
+            // Vanilla launchers ignore this field and keep using the default auth server.
+            var altServers = new JsonArray();
+            foreach (var altServer in NetManager.ParseAltAuthServers(_cfg.GetCVar(CVars.AuthAltServers)))
+            {
+                altServers.Add(altServer);
+            }
+
+            authInfo["alt_servers"] = altServers;
 
             var jObject = new JsonObject
             {

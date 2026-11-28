@@ -1110,6 +1110,17 @@ namespace Robust.Shared
             CVarDef.Create("auth.server", AuthManager.DefaultAuthServer, CVar.SERVERONLY);
 
         /// <summary>
+        /// Comma-separated list of additional authentication server addresses that are accepted alongside
+        /// <see cref="AuthServer"/>. These must implement the same session API (join/hasJoined).
+        /// </summary>
+        /// <remarks>
+        /// These are advertised to launchers via the status API so that they can log in through them.
+        /// An auth server listed here is fully trusted to vouch for any user ID, so only list ones you control.
+        /// </remarks>
+        public static readonly CVarDef<string> AuthAltServers =
+            CVarDef.Create("auth.alt_servers", "", CVar.SERVERONLY);
+
+        /// <summary>
         /// Trust score for unauthenticated localhost connections
         /// </summary>
         public static readonly CVarDef<float> AuthLocalTrust =

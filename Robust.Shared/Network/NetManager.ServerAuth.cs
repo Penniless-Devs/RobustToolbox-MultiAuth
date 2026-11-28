@@ -140,13 +140,7 @@ namespace Robust.Shared.Network
                     var authHashBytes = MakeAuthHash(sharedSecret, CryptoPublicKey!);
                     var authHash = Base64Helpers.ConvertToBase64Url(authHashBytes);
 
-                    var url = $"{authServer}api/session/hasJoined" +
-                              $"?hash={authHash}&" +
-                              $"userId={msgEncResponse.UserId}";
-                    var serverUrl = _config.GetCVar(CVars.HubServerUrl);
-                    if (!string.IsNullOrWhiteSpace(serverUrl))
-                        url += $"&serverUrl={Uri.EscapeDataString(serverUrl)}";
-                    var joinedRespJson = await _http.Client.GetFromJsonAsync<HasJoinedResponse>(url);
+                    var joinedRespJson = await SAQueryHasJoined(authServer, authHash, msgEncResponse.UserId);
 
                     if (joinedRespJson is not {IsValid: true})
                     {
@@ -331,6 +325,119 @@ namespace Robust.Shared.Network
                 _logger.Error("Exception during handshake with peer {0}:\n{1}",
                     NetUtility.ToHexString(connection.RemoteUniqueIdentifier), e);
             }
+        }
+
+        /// <summary>
+        /// Parses <see cref="CVars.AuthAltServers"/> into a list of normalized base URLs.
+        /// </summary>
+        public static string[] ParseAltAuthServers(string cvarValue)
+        {
+            return cvarValue
+                .Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)
+                .Select(s => s.EndsWith('/') ? s : s + "/")
+                .Distinct()
+                .ToArray();
+        }
+
+        /// <summary>
+        /// Ask the primary auth server and all alternative auth servers whether the given user has joined.
+        /// The client does not tell us which one it used, so we ask all of them and take the first that confirms.
+        /// </summary>
+        private async Task<HasJoinedResponse?> SAQueryHasJoined(string authServer, string authHash, Guid userId)
+        {
+            var primaryUrl = $"{authServer}api/session/hasJoined?hash={authHash}&userId={userId}";
+            var serverUrl = _config.GetCVar(CVars.HubServerUrl);
+            if (!string.IsNullOrWhiteSpace(serverUrl))
+                primaryUrl += $"&serverUrl={Uri.EscapeDataString(serverUrl)}";
+
+            var altServers = ParseAltAuthServers(_config.GetCVar(CVars.AuthAltServers));
+            if (altServers.Length == 0)
+                return await _http.Client.GetFromJsonAsync<HasJoinedResponse>(primaryUrl);
+
+            var pending = altServers
+                .Where(alt => alt != authServer)
+                .Select(alt => QueryOne(alt, $"{alt}api/session/hasJoined?hash={authHash}&userId={userId}", true))
+                .Append(QueryOne(authServer, primaryUrl, false))
+                .ToList();
+
+            while (pending.Count > 0)
+            {
+                var finished = await Task.WhenAny(pending);
+                pending.Remove(finished);
+
+                if (await finished is { } valid)
+                    return valid;
+            }
+
+            return null;
+
+            async Task<HasJoinedResponse?> QueryOne(string server, string url, bool isAlt)
+            {
+                try
+                {
+                    var resp = await _http.Client.GetFromJsonAsync<HasJoinedResponse>(url);
+                    if (resp is not { IsValid: true, UserData: not null, ConnectionData: not null })
+                        return null;
+
+                    if (resp.UserData.UserId != userId)
+                    {
+                        _authLogger.Warning(
+                            "Auth server {Server} returned user ID {Returned} when asked about {Expected}, ignoring",
+                            server, resp.UserData.UserId, userId);
+                        return null;
+                    }
+
+                    if (isAlt && !SAIsAcceptableAltIdentity(server, resp.UserData))
+                        return null;
+
+                    _authLogger.Debug("User {UserId} authenticated by {Server}", userId, server);
+                    return resp;
+                }
+                catch (Exception e)
+                {
+                    // One auth server being down must not stop logins through the others.
+                    _authLogger.Warning("Failed to query auth server {Server}: {Exception}", server, e);
+                    return null;
+                }
+            }
+        }
+
+        /// <summary>
+        /// The UUID version that user IDs from alt auth servers must have.
+        /// </summary>
+        /// <remarks>
+        /// User IDs of regular accounts (and of guests) are random version 4 UUIDs.
+        /// Alt auth servers issue version 8 ("custom") ones instead, so the two can never be the same ID.
+        /// </remarks>
+        public const int AltAuthUserIdVersion = 8;
+
+        /// <summary>
+        /// Check that an identity an alt auth server vouches for cannot be mistaken for a regular account.
+        /// </summary>
+        /// <remarks>
+        /// Without this, a compromised or misbehaving alt auth server could log people in as any regular account,
+        /// admins included, simply by claiming their user ID or name.
+        /// </remarks>
+        private bool SAIsAcceptableAltIdentity(string altServer, HasJoinedUserData userData)
+        {
+            // Regular account names can never contain an @, so requiring one keeps the two kinds of name apart.
+            if (!userData.UserName.Contains('@'))
+            {
+                _authLogger.Warning(
+                    "Alt auth server {Server} gave user {UserId} the name {UserName}, which lacks an @ suffix. Rejecting",
+                    altServer, userData.UserId, userData.UserName);
+                return false;
+            }
+
+            if (userData.UserId.Version != AltAuthUserIdVersion)
+            {
+                _authLogger.Warning(
+                    "Alt auth server {Server} vouched for user ID {UserId}, which is not a version {Version} UUID. Rejecting",
+                    altServer, userData.UserId, AltAuthUserIdVersion);
+                return false;
+            }
+
+            return true;
         }
 
         private async Task<(NetUserId, LoginType)> AssignUserIdAsync(string username)
